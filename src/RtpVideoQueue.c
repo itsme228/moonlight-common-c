@@ -347,10 +347,10 @@ cleanup_packets:
                 // here in rare cases where FEC recovery is required. I'm unsure if it
                 // is our bug, NVIDIA's, or something else, but we don't want the corrupt
                 // packet to by ingested by our depacketizer (or worse, the decoder).
-                if (i == 0 && !(nvPacket->flags & FLAG_SOF)) {
+                if (i == 0 && queue->multiFecCurrentBlockNumber == 0 && !(nvPacket->flags & FLAG_SOF)) {
                     PACKET_RECOVERY_FAILURE();
                 }
-                if (i == queue->bufferDataPackets - 1 && !(nvPacket->flags & FLAG_EOF)) {
+                if (i == queue->bufferDataPackets - 1 && queue->multiFecCurrentBlockNumber == queue->multiFecLastBlockNumber && !(nvPacket->flags & FLAG_EOF)) {
                     PACKET_RECOVERY_FAILURE();
                 }
                 if (i > 0 && i < queue->bufferDataPackets - 1 && !(nvPacket->flags & FLAG_CONTAINS_PIC_DATA)) {
