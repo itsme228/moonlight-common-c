@@ -100,6 +100,10 @@ typedef struct _STREAM_CONFIGURATION {
     // in /launch and /resume requests.
     char remoteInputAesKey[16];
     char remoteInputAesIv[16];
+
+    // USBridge/Rubylight extension: request Variable Refresh Rate (VRR)
+    // low-latency arrival pacing (x-ss-video[0].vrrLowLatency:1).
+    bool vrrRequested;
 } STREAM_CONFIGURATION, *PSTREAM_CONFIGURATION;
 
 // Use this function to zero the stream configuration when allocated on the stack or heap
@@ -758,6 +762,14 @@ int LiSendMidiEvent(const uint8_t* data, uint16_t length);
 // Sends a phase lock report (control message 0x5530): how frames land against this
 // client's display latch, about twice a second. A host without phase lock ignores it.
 int LiSendPhaseReport(const uint8_t* data, uint16_t length);
+
+// Returns true if the host supports 0x5530 phase lock reports (either it listed
+// 0x5530 in a=x-rl-control:, or it didn't send a=x-rl-control: at all).
+bool LiHostSupportsPhaseLock(void);
+
+// Sets whether the client requests VRR low-latency mode (x-ss-video[0].vrrLowLatency:1)
+// in RTSP ANNOUNCE for the next LiStartConnection().
+void LiSetVrrRequested(bool vrr);
 
 // USBridge extension: sends one Opus frame (48kHz, mono, at most
 // LI_MIC_MAX_FRAME bytes) of the client's microphone to the host, which plays

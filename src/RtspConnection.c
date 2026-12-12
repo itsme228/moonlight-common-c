@@ -1165,6 +1165,26 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
             SunshineFeatureFlags = 0;
         }
 
+        // Rubylight hosts list supported control messages in a=x-rl-control: lines.
+        // If present, only send 0x5530 phase lock reports when 0x5530 is listed.
+        // Hosts without a=x-rl-control: (e.g. RustShine) keep phase lock allowed.
+        HostSupportsPhaseLock = true;
+        {
+            const char* rlLine = strstr(response.payload, "a=x-rl-control:");
+            if (rlLine != NULL) {
+                HostSupportsPhaseLock = false;
+                while (rlLine != NULL) {
+                    const char* lineEnd = strpbrk(rlLine, "\r\n");
+                    const char* hit = strstr(rlLine, "0x5530");
+                    if (hit != NULL && (lineEnd == NULL || hit < lineEnd)) {
+                        HostSupportsPhaseLock = true;
+                        break;
+                    }
+                    rlLine = strstr(rlLine + 15, "a=x-rl-control:");
+                }
+            }
+        }
+
         // Look for the Sunshine encryption flags in the SDP attributes
         if (!parseSdpAttributeToUInt(response.payload, "x-ss-general.encryptionSupported", &EncryptionFeaturesSupported)) {
             EncryptionFeaturesSupported = 0;

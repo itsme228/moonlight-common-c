@@ -310,6 +310,10 @@ static PSDP_OPTION getAttributesList(char*urlSafeAddr) {
         else {
             err |= addAttributeString(&optionHead, "x-ss-video[0].chromaSamplingType", "0");
         }
+
+        if (StreamConfig.vrrRequested || VrrRequested) {
+            err |= addAttributeString(&optionHead, "x-ss-video[0].vrrLowLatency", "1");
+        }
     }
 
     snprintf(payloadStr, sizeof(payloadStr), "%d", StreamConfig.width);

@@ -155,3 +155,11 @@ uint64_t LiGetMicroseconds(void) {
 uint32_t LiGetHostFeatureFlags(void) {
     return SunshineFeatureFlags;
 }
+
+bool LiHostSupportsPhaseLock(void) {
+    return HostSupportsPhaseLock;
+}
+
+void LiSetVrrRequested(bool vrr) {
+    VrrRequested = vrr;
+}
