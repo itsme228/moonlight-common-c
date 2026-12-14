@@ -1,4 +1,5 @@
 #include "Limelight-internal.h"
+#include <rs.h>
 
 static SOCKET inputSock = INVALID_SOCKET;
 static unsigned char currentAesIv[16];
@@ -779,8 +780,49 @@ int LiSendCameraFrame(uint16_t frameNumber, uint8_t flags, const uint8_t* data, 
 
     // All or nothing: a partial access unit is useless to the host.
     chunks = (length + LI_CAMERA_MAX_CHUNK - 1) / LI_CAMERA_MAX_CHUNK;
-    if (LbqGetItemCount(&packetQueue) + chunks + CAMERA_QUEUE_RESERVE > MAX_QUEUED_INPUT_PACKETS) {
+    uint32_t parityChunks = 0;
+    if (chunks >= 1 && chunks <= 200) {
+        parityChunks = (chunks * 20 + 99) / 100;
+        if (chunks + parityChunks > 255) {
+            parityChunks = 255 - chunks;
+        }
+    }
+    if (LbqGetItemCount(&packetQueue) + chunks + parityChunks + CAMERA_QUEUE_RESERVE > MAX_QUEUED_INPUT_PACKETS) {
         return LI_ERR_CAMERA_BUSY;
+    }
+
+    uint32_t shardLen = length < LI_CAMERA_MAX_CHUNK ? length : LI_CAMERA_MAX_CHUNK;
+    uint8_t* shardsBuf = NULL;
+    uint8_t* shardPtrs[255];
+    if (parityChunks > 0) {
+        static int rsInited = 0;
+        if (!rsInited) {
+            reed_solomon_init();
+            rsInited = 1;
+        }
+        shardsBuf = (uint8_t*)calloc(chunks + parityChunks, shardLen);
+        if (shardsBuf != NULL) {
+            for (uint32_t i = 0; i < chunks; i++) {
+                shardPtrs[i] = shardsBuf + (i * shardLen);
+                uint32_t off = i * LI_CAMERA_MAX_CHUNK;
+                uint32_t copyLen = (length - off) < shardLen ? (length - off) : shardLen;
+                memcpy(shardPtrs[i], data + off, copyLen);
+            }
+            for (uint32_t i = 0; i < parityChunks; i++) {
+                shardPtrs[chunks + i] = shardsBuf + ((chunks + i) * shardLen);
+            }
+            reed_solomon* rs = reed_solomon_new((int)chunks, (int)parityChunks);
+            if (rs != NULL) {
+                reed_solomon_encode(rs, shardPtrs, (int)(chunks + parityChunks), (int)shardLen);
+                reed_solomon_release(rs);
+            } else {
+                free(shardsBuf);
+                shardsBuf = NULL;
+                parityChunks = 0;
+            }
+        } else {
+            parityChunks = 0;
+        }
     }
 
     for (offset = 0; offset < length; offset += LI_CAMERA_MAX_CHUNK) {
@@ -791,6 +833,7 @@ int LiSendCameraFrame(uint16_t frameNumber, uint8_t flags, const uint8_t* data, 
 
         holder = allocatePacketHolder((int)(sizeof(UB_CAMERA_PACKET) + chunk));
         if (holder == NULL) {
+            free(shardsBuf);
             return -1;
         }
 
@@ -803,8 +846,8 @@ int LiSendCameraFrame(uint16_t frameNumber, uint8_t flags, const uint8_t* data, 
         packet->header.size = BE32((uint32_t)(sizeof(UB_CAMERA_PACKET) - sizeof(packet->data) - sizeof(uint32_t) + chunk));
         packet->header.magic = LE32(UB_CAMERA_MAGIC);
         packet->frame = LE16(frameNumber);
-        packet->flags = flags;
-        packet->reserved = 0;
+        packet->flags = flags & 0x01;
+        packet->reserved = parityChunks > 0 ? (uint8_t)chunks : 0;
         packet->total = LE32(length);
         packet->offset = LE32(offset);
         packet->length = LE16(chunk);
@@ -815,9 +858,36 @@ int LiSendCameraFrame(uint16_t frameNumber, uint8_t flags, const uint8_t* data, 
             LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
             Limelog("Input queue reached maximum size limit\n");
             freePacketHolder(holder);
+            free(shardsBuf);
             return LI_ERR_CAMERA_BUSY;
         }
     }
+
+    for (uint32_t p = 0; p < parityChunks; p++) {
+        PPACKET_HOLDER holder = allocatePacketHolder((int)(sizeof(UB_CAMERA_PACKET) + shardLen));
+        if (holder == NULL) {
+            break;
+        }
+        holder->channelId = CTRL_CHANNEL_CAMERA;
+        holder->enetPacketFlags = 0;
+
+        PUB_CAMERA_PACKET packet = (PUB_CAMERA_PACKET)&holder->packet;
+        packet->header.size = BE32((uint32_t)(sizeof(UB_CAMERA_PACKET) - sizeof(packet->data) - sizeof(uint32_t) + shardLen));
+        packet->header.magic = LE32(UB_CAMERA_MAGIC);
+        packet->frame = LE16(frameNumber);
+        packet->flags = (flags & 0x01) | 0x02;
+        packet->reserved = (uint8_t)chunks;
+        packet->total = LE32(length);
+        packet->offset = LE32(p);
+        packet->length = LE16((uint16_t)shardLen);
+        memcpy(packet->data, shardPtrs[chunks + p], shardLen);
+
+        if (LbqOfferQueueItem(&packetQueue, holder, &holder->entry) != LBQ_SUCCESS) {
+            freePacketHolder(holder);
+            break;
+        }
+    }
+    free(shardsBuf);
 
     return 0;
 }
