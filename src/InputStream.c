@@ -2,6 +2,9 @@
 #include <rs.h>
 
 static SOCKET inputSock = INVALID_SOCKET;
+static SOCKET cameraUdpSocket = INVALID_SOCKET;
+static struct sockaddr_storage cameraUdpAddr;
+static SOCKADDR_LEN cameraUdpAddrLen = 0;
 static unsigned char currentAesIv[16];
 static bool initialized;
 static bool encryptedControlStream;
@@ -124,12 +127,29 @@ int initializeInputStream(void) {
     memset(&currentAbsoluteMouseState, 0, sizeof(currentAbsoluteMouseState));
     PltCreateMutex(&batchedInputMutex);
 
+    cameraUdpSocket = bindUdpSocket(RemoteAddr.ss_family, &LocalAddr, AddrLen, 0, SOCK_QOS_TYPE_VIDEO);
+    cameraUdpAddr = RemoteAddr;
+    cameraUdpAddrLen = AddrLen;
+    {
+        uint16_t camPort = ControlPortNumber != 0 ? (uint16_t)(ControlPortNumber + 2) : 48001;
+        if (cameraUdpAddr.ss_family == AF_INET) {
+            ((struct sockaddr_in*)&cameraUdpAddr)->sin_port = htons(camPort);
+        } else if (cameraUdpAddr.ss_family == AF_INET6) {
+            ((struct sockaddr_in6*)&cameraUdpAddr)->sin6_port = htons(camPort);
+        }
+    }
+
     return 0;
 }
 
 // Destroys and cleans up the input stream
 void destroyInputStream(void) {
     PLINKED_BLOCKING_QUEUE_ENTRY entry, nextEntry;
+
+    if (cameraUdpSocket != INVALID_SOCKET) {
+        closeSocket(cameraUdpSocket);
+        cameraUdpSocket = INVALID_SOCKET;
+    }
 
     PltDestroyCryptoContext(cryptoContext);
 
@@ -767,11 +787,12 @@ int LiSendCameraFrame(uint16_t frameNumber, uint8_t flags, const uint8_t* data, 
         return -2;
     }
 
-    // This is a USBridge protocol extension
-    // Chunks are bigger than the legacy (separately encrypted) input path
-    // takes; only the encrypted control stream carries them.
-    if (!(SunshineFeatureFlags & LI_FF_USBRIDGE_CAMERA) || !encryptedControlStream) {
+    if (!(SunshineFeatureFlags & LI_FF_USBRIDGE_CAMERA)) {
         return LI_ERR_UNSUPPORTED;
+    }
+
+    if (cameraUdpSocket == INVALID_SOCKET) {
+        return -1;
     }
 
     if (length == 0 || length > LI_CAMERA_MAX_FRAME || data == NULL) {
@@ -786,9 +807,6 @@ int LiSendCameraFrame(uint16_t frameNumber, uint8_t flags, const uint8_t* data, 
         if (chunks + parityChunks > 255) {
             parityChunks = 255 - chunks;
         }
-    }
-    if (LbqGetItemCount(&packetQueue) + chunks + parityChunks + CAMERA_QUEUE_RESERVE > MAX_QUEUED_INPUT_PACKETS) {
-        return LI_ERR_CAMERA_BUSY;
     }
 
     uint32_t shardLen = length < LI_CAMERA_MAX_CHUNK ? length : LI_CAMERA_MAX_CHUNK;
@@ -825,25 +843,13 @@ int LiSendCameraFrame(uint16_t frameNumber, uint8_t flags, const uint8_t* data, 
         }
     }
 
+    uint8_t pktBuf[sizeof(UB_CAMERA_PACKET) + LI_CAMERA_MAX_CHUNK];
     for (offset = 0; offset < length; offset += LI_CAMERA_MAX_CHUNK) {
-        PPACKET_HOLDER holder;
-        PUB_CAMERA_PACKET packet;
+        PUB_CAMERA_PACKET packet = (PUB_CAMERA_PACKET)pktBuf;
         uint16_t chunk = (uint16_t)((length - offset) < LI_CAMERA_MAX_CHUNK ? (length - offset) : LI_CAMERA_MAX_CHUNK);
-        int err;
+        uint32_t pktLen = (uint32_t)(offsetof(UB_CAMERA_PACKET, data) + chunk);
 
-        holder = allocatePacketHolder((int)(sizeof(UB_CAMERA_PACKET) + chunk));
-        if (holder == NULL) {
-            free(shardsBuf);
-            return -1;
-        }
-
-        // Unreliable on a channel of its own: a lost chunk must not hold up
-        // the next frames, nor any other input.
-        holder->channelId = CTRL_CHANNEL_CAMERA;
-        holder->enetPacketFlags = 0;
-
-        packet = (PUB_CAMERA_PACKET)&holder->packet;
-        packet->header.size = BE32((uint32_t)(sizeof(UB_CAMERA_PACKET) - sizeof(packet->data) - sizeof(uint32_t) + chunk));
+        packet->header.size = BE32((uint32_t)(offsetof(UB_CAMERA_PACKET, data) - sizeof(uint32_t) + chunk));
         packet->header.magic = LE32(UB_CAMERA_MAGIC);
         packet->frame = LE16(frameNumber);
         packet->flags = flags & 0x01;
@@ -853,26 +859,15 @@ int LiSendCameraFrame(uint16_t frameNumber, uint8_t flags, const uint8_t* data, 
         packet->length = LE16(chunk);
         memcpy(packet->data, data + offset, chunk);
 
-        err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
-        if (err != LBQ_SUCCESS) {
-            LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
-            Limelog("Input queue reached maximum size limit\n");
-            freePacketHolder(holder);
-            free(shardsBuf);
-            return LI_ERR_CAMERA_BUSY;
-        }
+        sendto(cameraUdpSocket, (const char*)pktBuf, (int)pktLen, 0,
+               (struct sockaddr*)&cameraUdpAddr, cameraUdpAddrLen);
     }
 
     for (uint32_t p = 0; p < parityChunks; p++) {
-        PPACKET_HOLDER holder = allocatePacketHolder((int)(sizeof(UB_CAMERA_PACKET) + shardLen));
-        if (holder == NULL) {
-            break;
-        }
-        holder->channelId = CTRL_CHANNEL_CAMERA;
-        holder->enetPacketFlags = 0;
+        PUB_CAMERA_PACKET packet = (PUB_CAMERA_PACKET)pktBuf;
+        uint32_t pktLen = (uint32_t)(offsetof(UB_CAMERA_PACKET, data) + shardLen);
 
-        PUB_CAMERA_PACKET packet = (PUB_CAMERA_PACKET)&holder->packet;
-        packet->header.size = BE32((uint32_t)(sizeof(UB_CAMERA_PACKET) - sizeof(packet->data) - sizeof(uint32_t) + shardLen));
+        packet->header.size = BE32((uint32_t)(offsetof(UB_CAMERA_PACKET, data) - sizeof(uint32_t) + shardLen));
         packet->header.magic = LE32(UB_CAMERA_MAGIC);
         packet->frame = LE16(frameNumber);
         packet->flags = (flags & 0x01) | 0x02;
@@ -882,10 +877,8 @@ int LiSendCameraFrame(uint16_t frameNumber, uint8_t flags, const uint8_t* data, 
         packet->length = LE16((uint16_t)shardLen);
         memcpy(packet->data, shardPtrs[chunks + p], shardLen);
 
-        if (LbqOfferQueueItem(&packetQueue, holder, &holder->entry) != LBQ_SUCCESS) {
-            freePacketHolder(holder);
-            break;
-        }
+        sendto(cameraUdpSocket, (const char*)pktBuf, (int)pktLen, 0,
+               (struct sockaddr*)&cameraUdpAddr, cameraUdpAddrLen);
     }
     free(shardsBuf);
 
